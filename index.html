@@ -1,0 +1,440 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>PortalTab (2-Window Edition) — Cross-Window Physics Handoff</title>
+  <style>
+    :root {
+      --bg: #050811;
+      --panel: rgba(15, 23, 42, 0.85);
+      --border: #1e293b;
+      --text: #f8fafc;
+      --muted: #94a3b8;
+      --accent: #38bdf8;
+      --portal: #22d3ee;
+      --portal-glow: rgba(34, 211, 238, 0.65);
+      --ok: #22c55e;
+      --warn: #f59e0b;
+    }
+
+    * { box-sizing: border-box; user-select: none; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      width: 100%;
+      height: 100%;
+      overflow: hidden;
+      background: radial-gradient(circle at 50% 50%, #0b1326 0%, #050811 100%);
+      color: var(--text);
+      font-family: system-ui, -apple-system, sans-serif;
+    }
+
+    canvas {
+      display: block;
+      width: 100%;
+      height: 100%;
+      cursor: grab;
+    }
+    canvas:active { cursor: grabbing; }
+
+    /* Glowing Portal Edges */
+    .portal-edge {
+      position: fixed;
+      top: 0;
+      bottom: 0;
+      width: 8px;
+      pointer-events: none;
+      opacity: 0;
+      transition: opacity 0.2s ease;
+      z-index: 5;
+    }
+    .portal-edge.left {
+      left: 0;
+      background: linear-gradient(to right, var(--portal), transparent);
+      box-shadow: 0 0 24px 6px var(--portal-glow);
+    }
+    .portal-edge.right {
+      right: 0;
+      background: linear-gradient(to left, var(--portal), transparent);
+      box-shadow: 0 0 24px 6px var(--portal-glow);
+    }
+    .portal-edge.active { opacity: 1; }
+
+    /* Compact HUD */
+    #hud {
+      position: fixed;
+      top: 14px;
+      left: 14px;
+      background: var(--panel);
+      backdrop-filter: blur(8px);
+      border: 1px solid var(--border);
+      border-radius: 10px;
+      padding: 10px 14px;
+      font-size: 0.78rem;
+      line-height: 1.5;
+      z-index: 10;
+      pointer-events: none;
+      min-width: 225px;
+    }
+    .hud-title {
+      font-weight: 800;
+      color: var(--accent);
+      letter-spacing: 0.04em;
+      margin-bottom: 4px;
+      display: flex;
+      align-items: center;
+      gap: 6px;
+    }
+    .status-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--warn);
+    }
+    .status-dot.connected {
+      background: var(--ok);
+      box-shadow: 0 0 8px var(--ok);
+    }
+    .hud-row { color: var(--muted); }
+    .hud-row strong { color: var(--text); font-family: ui-monospace, monospace; }
+
+    #hint {
+      position: fixed;
+      bottom: 14px;
+      left: 50%;
+      transform: translateX(-50%);
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: 999px;
+      padding: 6px 14px;
+      font-size: 0.76rem;
+      color: var(--muted);
+      pointer-events: none;
+      z-index: 10;
+    }
+  </style>
+</head>
+<body>
+  <div class="portal-edge left" id="edge-left"></div>
+  <div class="portal-edge right" id="edge-right"></div>
+
+  <div id="hud">
+    <div class="hud-title">
+      <span class="status-dot" id="status-dot"></span>
+      <span>PORTALTAB</span>
+    </div>
+    <div class="hud-row">Window ID: <strong id="hud-id">-</strong></div>
+    <div class="hud-row">Peer Status: <strong id="hud-peer">Searching...</strong></div>
+    <div class="hud-row">Portal Side: <strong id="hud-portal">NONE</strong></div>
+  </div>
+
+  <div id="hint">Click &amp; flick the orb — place 2 windows side-by-side to open the portal</div>
+
+  <canvas id="canvas"></canvas>
+
+  <script>
+    const CHANNEL_NAME = "portaltab-sync";
+    const HEARTBEAT_INTERVAL = 350;
+    const PEER_TIMEOUT = 1200; // Reverts portal to solid wall within ~1.2s of closing
+    const BALL_RADIUS = 22;
+
+    const myId = (crypto.randomUUID ? crypto.randomUUID() : String(Math.random()).slice(2)).slice(0, 8);
+    const channel = new BroadcastChannel(CHANNEL_NAME);
+
+    const canvas = document.getElementById("canvas");
+    const ctx = canvas.getContext("2d");
+    const edgeLeft = document.getElementById("edge-left");
+    const edgeRight = document.getElementById("edge-right");
+    const statusDot = document.getElementById("status-dot");
+    const hudId = document.getElementById("hud-id");
+    const hudPeer = document.getElementById("hud-peer");
+    const hudPortal = document.getElementById("hud-portal");
+
+    hudId.textContent = myId;
+
+    // Peer tracking map: peerId -> { bounds, timestamp }
+    const peers = new Map();
+    let activePortalSide = null; // "left" | "right" | null
+    let activePeer = null;       // { id, bounds }
+
+    // Ball state (null when the ball is currently inside another window)
+    let ball = null;
+    let isDragging = false;
+    let dragStart = null;
+    let lastDrag = null;
+    let trail = [];
+    let handoffCooldown = 0; // Prevents duplicate handoff messages on the crossing frame
+
+    function resize() {
+      canvas.width = window.innerWidth;
+      canvas.height = window.innerHeight;
+    }
+    window.addEventListener("resize", () => {
+      resize();
+      broadcastHeartbeat();
+    });
+    resize();
+
+    // Shared screen-space bounding box of this window's viewport
+    function getWindowBounds(id) {
+      const chromeOffsetY = window.outerHeight - window.innerHeight;
+      return {
+        id,
+        x: window.screenX,
+        y: window.screenY + chromeOffsetY,
+        width: window.innerWidth,
+        height: window.innerHeight,
+        timestamp: Date.now()
+      };
+    }
+
+    function broadcastHeartbeat() {
+      channel.postMessage({
+        type: "heartbeat",
+        bounds: getWindowBounds(myId)
+      });
+    }
+
+    // Determine which side (left/right) shares a portal with a peer window
+    function updatePortalStatus() {
+      const now = Date.now();
+      for (const [id, data] of peers.entries()) {
+        if (now - data.timestamp > PEER_TIMEOUT) {
+          peers.delete(id);
+        }
+      }
+
+      const my = getWindowBounds(myId);
+      const myCenterX = my.x + my.width / 2;
+
+      let chosenSide = null;
+      let chosenPeer = null;
+      let bestDist = Infinity;
+
+      for (const [id, data] of peers.entries()) {
+        const p = data.bounds;
+        const pCenterX = p.x + p.width / 2;
+        const side = pCenterX >= myCenterX ? "right" : "left";
+        const dist = Math.abs(pCenterX - myCenterX);
+        if (dist < bestDist) {
+          bestDist = dist;
+          chosenSide = side;
+          chosenPeer = { id, bounds: p };
+        }
+      }
+
+      activePortalSide = chosenSide;
+      activePeer = chosenPeer;
+
+      const connected = Boolean(activePeer);
+      statusDot.classList.toggle("connected", connected);
+      hudPeer.textContent = connected ? `Connected (${activePeer.id})` : "Solo (open 2nd tab)";
+      hudPortal.textContent = activePortalSide ? activePortalSide.toUpperCase() : "NONE";
+
+      edgeLeft.classList.toggle("active", activePortalSide === "left");
+      edgeRight.classList.toggle("active", activePortalSide === "right");
+    }
+
+    // Elect one initial window to spawn the ball if none exists
+    function spawnBall(x, y, vx, vy) {
+      ball = { x, y, vx, vy, r: BALL_RADIUS };
+      trail = [];
+    }
+
+    // Spawn ball on startup in the first window (reclaimed if peer closes with ball)
+    spawnBall(window.innerWidth / 2, window.innerHeight / 2, 260, 140);
+
+    channel.addEventListener("message", (event) => {
+      const msg = event.data;
+      if (!msg) return;
+
+      if (msg.type === "heartbeat" && msg.bounds && msg.bounds.id !== myId) {
+        peers.set(msg.bounds.id, { bounds: msg.bounds, timestamp: Date.now() });
+        updatePortalStatus();
+      }
+
+      if (msg.type === "handoff" && msg.targetId === myId) {
+        const my = getWindowBounds(myId);
+        // Translate incoming screenY back into this window's local Y coordinate
+        const localY = Math.max(
+          BALL_RADIUS,
+          Math.min(canvas.height - BALL_RADIUS, msg.screenY - my.y)
+        );
+        const spawnX = msg.entrySide === "left" ? BALL_RADIUS + 2 : canvas.width - BALL_RADIUS - 2;
+        spawnBall(spawnX, localY, msg.vx, msg.vy);
+        handoffCooldown = 0.25;
+      }
+
+      if (msg.type === "ball_claimed" && msg.ownerId !== myId) {
+        // Another window already spawned or received the ball
+        if (ball && msg.priority) ball = null;
+      }
+    });
+
+    // Click-and-flick launcher
+    canvas.addEventListener("pointerdown", (e) => {
+      if (!ball) return;
+      const dx = e.clientX - ball.x;
+      const dy = e.clientY - ball.y;
+      if (Math.hypot(dx, dy) <= ball.r * 1.8) {
+        isDragging = true;
+        dragStart = { x: e.clientX, y: e.clientY, t: performance.now() };
+        lastDrag = { ...dragStart };
+        ball.vx = 0;
+        ball.vy = 0;
+      }
+    });
+
+    canvas.addEventListener("pointermove", (e) => {
+      if (!isDragging || !ball) return;
+      ball.x = e.clientX;
+      ball.y = e.clientY;
+      lastDrag = { x: e.clientX, y: e.clientY, t: performance.now() };
+    });
+
+    canvas.addEventListener("pointerup", (e) => {
+      if (!isDragging || !ball) return;
+      isDragging = false;
+      const dt = Math.max(0.016, (performance.now() - dragStart.t) / 1000);
+      ball.vx = Math.max(-1100, Math.min(1100, (e.clientX - dragStart.x) / dt * 0.85));
+      ball.vy = Math.max(-1100, Math.min(1100, (e.clientY - dragStart.y) / dt * 0.85));
+    });
+
+    // Frame-rate-independent physics loop
+    let lastTime = performance.now();
+    function loop(now) {
+      const dt = Math.min(0.05, (now - lastTime) / 1000);
+      lastTime = now;
+
+      if (handoffCooldown > 0) handoffCooldown -= dt;
+
+      if (ball && !isDragging) {
+        ball.x += ball.vx * dt;
+        ball.y += ball.vy * dt;
+
+        // Top & bottom walls always bounce
+        if (ball.y - ball.r < 0) {
+          ball.y = ball.r;
+          ball.vy = Math.abs(ball.vy);
+        } else if (ball.y + ball.r > canvas.height) {
+          ball.y = canvas.height - ball.r;
+          ball.vy = -Math.abs(ball.vy);
+        }
+
+        const my = getWindowBounds(myId);
+
+        // Right edge: handoff if right portal is open, else bounce
+        if (ball.x + ball.r >= canvas.width) {
+          if (activePortalSide === "right" && activePeer && ball.vx > 0 && handoffCooldown <= 0) {
+            const payload = {
+              type: "handoff",
+              targetId: activePeer.id,
+              entrySide: "left",
+              screenY: my.y + ball.y,
+              vx: ball.vx,
+              vy: ball.vy
+            };
+            ball = null; // Clear local ball BEFORE/ON send to prevent duplicate spawns
+            trail = [];
+            handoffCooldown = 0.25;
+            channel.postMessage(payload);
+          } else {
+            ball.x = canvas.width - ball.r;
+            ball.vx = -Math.abs(ball.vx);
+          }
+        }
+
+        // Left edge: handoff if left portal is open, else bounce
+        if (ball && ball.x - ball.r <= 0) {
+          if (activePortalSide === "left" && activePeer && ball.vx < 0 && handoffCooldown <= 0) {
+            const payload = {
+              type: "handoff",
+              targetId: activePeer.id,
+              entrySide: "right",
+              screenY: my.y + ball.y,
+              vx: ball.vx,
+              vy: ball.vy
+            };
+            ball = null; // Clear local ball immediately to prevent duplicate handoff messages
+            trail = [];
+            handoffCooldown = 0.25;
+            channel.postMessage(payload);
+          } else {
+            ball.x = ball.r;
+            ball.vx = Math.abs(ball.vx);
+          }
+        }
+
+        // Trail
+        if (ball) {
+          trail.push({ x: ball.x, y: ball.y });
+          if (trail.length > 14) trail.shift();
+        }
+      }
+
+      draw();
+      requestAnimationFrame(loop);
+    }
+
+    function draw() {
+      ctx.clearRect(0, 0, canvas.width, canvas.height);
+
+      // Subtle background grid
+      ctx.strokeStyle = "rgba(56, 189, 248, 0.05)";
+      ctx.lineWidth = 1;
+      for (let x = 0; x < canvas.width; x += 48) {
+        ctx.beginPath();
+        ctx.moveTo(x, 0);
+        ctx.lineTo(x, canvas.height);
+        ctx.stroke();
+      }
+      for (let y = 0; y < canvas.height; y += 48) {
+        ctx.beginPath();
+        ctx.moveTo(0, y);
+        ctx.lineTo(canvas.width, y);
+        ctx.stroke();
+      }
+
+      if (ball) {
+        // Motion trail
+        for (let i = 0; i < trail.length; i++) {
+          const p = trail[i];
+          const alpha = (i + 1) / trail.length * 0.35;
+          ctx.beginPath();
+          ctx.arc(p.x, p.y, ball.r * ((i + 1) / trail.length), 0, Math.PI * 2);
+          ctx.fillStyle = `rgba(34, 211, 238, ${alpha})`;
+          ctx.fill();
+        }
+
+        // Glowing orb
+        const grad = ctx.createRadialGradient(
+          ball.x - 6, ball.y - 6, 4,
+          ball.x, ball.y, ball.r
+        );
+        grad.addColorStop(0, "#ffffff");
+        grad.addColorStop(0.45, "#22d3ee");
+        grad.addColorStop(1, "#0284c7");
+
+        ctx.save();
+        ctx.shadowColor = "rgba(34, 211, 238, 0.75)";
+        ctx.shadowBlur = 22;
+        ctx.beginPath();
+        ctx.arc(ball.x, ball.y, ball.r, 0, Math.PI * 2);
+        ctx.fillStyle = grad;
+        ctx.fill();
+        ctx.restore();
+      }
+    }
+
+    // Periodic heartbeat & peer timeout cleanup
+    broadcastHeartbeat();
+    setInterval(() => {
+      broadcastHeartbeat();
+      updatePortalStatus();
+    }, HEARTBEAT_INTERVAL);
+
+    requestAnimationFrame(loop);
+  </script>
+</body>
+</html>
